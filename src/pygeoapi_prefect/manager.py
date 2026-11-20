@@ -70,6 +70,22 @@ STATE_MAP = {
 }
 
 
+def _flow_run_job_id(run):
+    assigned = run.parameters.get('job_id')
+    if assigned:
+        return str(assigned)
+    if run.name.startswith(FLOW_RUN_NAME_PREFIX):
+        return run.name.removeprefix(FLOW_RUN_NAME_PREFIX)
+    return str(run.id)
+
+
+def _external_output(mime_type, output):
+    # pygeoapi serializes JSON itself. Passing JSON bytes would double encode it.
+    if mime_type == 'application/json' and isinstance(output, (bytes, str)):
+        return json.loads(output)
+    return output
+
+
 class PrefectManager(BaseManager):
     """Prefect-powered pygeoapi manager.
 
@@ -86,6 +102,7 @@ class PrefectManager(BaseManager):
 
     def __init__(self, manager_def: dict):
         super().__init__(manager_def)
+        self.access_policy = None
         self.is_async = True
         if self.connection is not None:
             result_storage = self.connection.get('result_storage', f'file://{Path.home()}/.prefect/storage')
@@ -100,13 +117,26 @@ class PrefectManager(BaseManager):
         if self.output_dir is None:
             self.output_dir = self.result_storage
         else:
-            if self.output_dir.startswith('file://'):
-                self.output_dir = LocalFileSystem(basepath=self.output_dir.removeprefix('file://'))
+            if str(self.output_dir).startswith('file://'):
+                self.output_dir = LocalFileSystem(basepath=str(self.output_dir).removeprefix('file://'))
             else:
                 self.output_dir = Block.load(self.output_dir)
             logger.warning("The job manager's 'output_dir' is only used for outputs from plain pygeoapi processes "
                            "and ignored for prefect processes. For prefect processes, output must be handled by "
                            "the flow itself.")
+
+    def _authorize(self, record, identifier, schedule=False):
+        policy = getattr(self, 'access_policy', None)
+        if policy is not None:
+            policy.authorize(record.parameters, identifier,
+                             state=getattr(record, 'state_type', None), schedule=schedule)
+
+    def _visible(self, record, identifier, schedule=False):
+        try:
+            self._authorize(record, identifier, schedule)
+            return True
+        except (JobNotFoundError, ScheduleNotFoundError):
+            return False
 
     def add_job(self, job_metadata: dict) -> str:
         """Add a job.
@@ -148,6 +178,9 @@ class PrefectManager(BaseManager):
                         prefect_states.append(k)
         else:
             prefect_states = [
+                StateType.SCHEDULED,
+                StateType.PENDING,
+                StateType.PAUSED,
                 StateType.RUNNING,
                 StateType.COMPLETED,
                 StateType.CRASHED,
@@ -165,12 +198,12 @@ class PrefectManager(BaseManager):
             logger.error(f"Could not connect to prefect server: {str(err)}")
             flow_runs = []
 
+        flow_runs = [run for run in flow_runs if self._visible(run, _flow_run_job_id(run))]
         number_matched = len(flow_runs)
-        if PAGINATION_ENABLED:
-            if offset:
-                flow_runs = flow_runs[offset:]
-            if limit:
-                flow_runs = flow_runs[:limit]
+        if offset:
+            flow_runs = flow_runs[offset:]
+        if limit is not None:
+            flow_runs = flow_runs[:limit]
         seen_flows = {}
         jobs = []
 
@@ -220,17 +253,19 @@ class PrefectManager(BaseManager):
             )
         except httpx.ConnectError as err:
             logger.error(f"Could not connect to prefect server: {str(err)}")
-            flow_runs = []
+            deployments = []
 
         schedules = []
         for deployment in deployments:
+            if not self._visible(deployment, self._deploy_name_to_schedule_id(deployment.name), schedule=True):
+                continue
             flow = anyio.run(_get_prefect_flow, deployment.flow_id)
             flow_runs = anyio.run(_get_prefect_flow_runs_for_deployment, deployment.name)
 
             deployment_status = self._deployment_to_schedule_status(deployment, flow, flow_runs)
             schedules.append(self._schedule_status_to_external(deployment_status))
         return {
-            'schedules': schedules,
+            'schedules': schedules[offset:offset + limit] if limit is not None else schedules[offset:],
             'numberMatched': len(schedules)
         }
 
@@ -257,7 +292,7 @@ class PrefectManager(BaseManager):
             generated_outputs = [None]
             mime_types = [None]
         else:
-            generated_outputs, mime_types = self._load_flow_outputs(internal.generated_outputs)
+            generated_outputs, mime_types = self._load_flow_outputs(internal.generated_outputs, internal.job_id)
         return {
             'process_id': internal.process_id,
             'identifier': internal.job_id,
@@ -326,6 +361,7 @@ class PrefectManager(BaseManager):
             raise ScheduleNotFoundError()
         else:
             deployment, prefect_flow, flow_runs = deploy_details
+            self._authorize(deployment, schedule_id, schedule=True)
             return self._deployment_to_schedule_status(deployment, prefect_flow, flow_runs)
 
     def get_schedule(self, job_id: str) -> Dict:
@@ -335,6 +371,7 @@ class PrefectManager(BaseManager):
             self, schedule_id: str
     ) -> bool:
         """Delete a schedule."""
+        self.get_schedule_internal(schedule_id)
         deploy_name = self._schedule_id_to_deploy_name(schedule_id)
 
         try:
@@ -356,14 +393,12 @@ class PrefectManager(BaseManager):
             self, schedule_id: str
     ) -> str:
         """Trigger a flow run for schedule."""
+        self.get_schedule_internal(schedule_id)
         deploy_name = self._schedule_id_to_deploy_name(schedule_id)
 
         try:
             flow_run = anyio.run(_trigger_prefect_flow_run_for_deployment, deploy_name)
-            print("FLOW RUN INFO")
-            print(flow_run)
-            logger.info(flow_run)
-            job_id = self._flow_run_name_to_job_id(flow_run.name)            
+            job_id = _flow_run_job_id(flow_run)
         except ObjectNotFound as err:
             raise ScheduleNotFoundError()
         except httpx.ConnectError as err:
@@ -383,13 +418,16 @@ class PrefectManager(BaseManager):
         """Delete a flow run."""
         flow_run_name = self._job_id_to_flow_run_name(job_id)
 
-        try:
-            job = self.get_job_internal(job_id, include_output=True)
-            success = delete_flow_outputs(job.generated_outputs)
-            if not success:
+        job = self.get_job_internal(job_id, include_output=True)
+        policy = getattr(self, 'access_policy', None)
+        if policy is not None and hasattr(policy, 'authorize_deletion'):
+            policy.authorize_deletion(job_id, job.execution_properties)
+        if job.generated_outputs:
+            if policy is not None:
+                # Validate all descriptors before deleting any directory.
+                self._load_flow_outputs(job.generated_outputs, job_id)
+            if not delete_flow_outputs(job.generated_outputs, job_id=job_id):
                 return False
-        except JobNotFoundError as err:
-            logger.warn(f"No job results found for Job: {job_id}")
 
         try:
             flow = anyio.run(_delete_prefect_flow_run, flow_run_name)
@@ -490,17 +528,18 @@ class PrefectManager(BaseManager):
         flow_run_name = self._job_id_to_flow_run_name(job_id)
         flow_result = {}
         if processor.deployment_info is None:  # will run locally and sync
-            flow_fn = processor.__class__.process_flow
-            flow_fn.flow_run_name = flow_run_name
-            flow_fn.persist_result = True
+            flow_fn = processor.__class__.process_flow.with_options(
+                flow_run_name=flow_run_name, persist_result=True,
+                result_serializer=self.result_serializer)
+            # Preserve the manager's existing local storage contract without
+            # registering a new server block. Mutate only this invocation's copy.
             flow_fn.result_storage = self.result_storage
-            flow_fn.result_serializer = self.result_serializer
             if chosen_mode == ProcessExecutionMode.sync_execute:
                 logger.info("synchronous execution without deployment")
                 try:
                     flow_result = flow_fn(**run_params)
-                except Exception as e:
-                    print(e)
+                except Exception:
+                    raise ProcessorExecuteError('Process execution failed') from None
             else:
                 raise NotImplementedError("Cannot run regular processes async")
         else:
@@ -520,19 +559,20 @@ class PrefectManager(BaseManager):
             }
             if chosen_mode == ProcessExecutionMode.sync_execute:
                 logger.info("synchronous execution with deployment")
-                flow_result = run_deployment(**run_kwargs)
+                deployed = run_deployment(**run_kwargs)
+                if deployed.state is None:
+                    raise ProcessorExecuteError('Deployment has no completed state')
+                flow_result = deployed.state.result()
             else:
                 logger.info("asynchronous execution")
-                flow_result = run_deployment(
+                run_deployment(
                     **run_kwargs, timeout=0  # has the effect of returning immediately
                 )
-        # ToDo: check/fix async execution and deployments
-        # flow_run, prefect_flow = _get_prefect_flow_run(flow_run_name)
-        # flow_result = flow_run.state.result(raise_on_failure=False)
-        generated_outputs, mime_types = self._load_flow_outputs(flow_result)
+                return 'application/json', None, JobStatus.accepted
+        generated_outputs, mime_types = self._load_flow_outputs(flow_result, job_id)
         # multiple outputs via multipart/related are not supported yet
         if mime_types:
-            return mime_types[0], generated_outputs[0], JobStatus.successful
+            return mime_types[0], _external_output(mime_types[0], generated_outputs[0]), JobStatus.successful
         else:
             return "text/plain", "success", JobStatus.successful
 
@@ -554,8 +594,6 @@ class PrefectManager(BaseManager):
         execution_parameters = execution_request.model_dump(
             by_alias=True, exclude_none=True)
         input_parameters = execution_parameters.get("inputs", {})
-        logger.warning(f"{execution_parameters=}")
-        logger.warning(f"{input_parameters=}")
 
         @flow(
             name=processor.metadata["id"],
@@ -645,14 +683,16 @@ class PrefectManager(BaseManager):
         # execution_request = ExecuteRequest(**data_dict)
         # this can raise a pydantic validation error
         execution_request = ExecuteRequest(inputs=data_dict)
-        logger.warning(f"{data_dict=}")
-        logger.warning(f"{execution_request=}")
 
         # Add ownership information to the request
         try:
             execution_request.properties["user_id"] = g.get("user_id")
         except AttributeError as err:
-            logger.warning(err)
+            raise ProcessorExecuteError('Execution identity unavailable') from None
+
+        policy = getattr(self, 'access_policy', None)
+        if policy is not None:
+            policy.bind(process_id, execution_request)
 
         execution_result = self._execute(
             process_id=process_id,
@@ -686,15 +726,16 @@ class PrefectManager(BaseManager):
                 by_alias=True, exclude_none=True
             )
         }
+        execution_request.properties['schedule_id'] = schedule_id
+        run_params['execution_request'] = execution_request.model_dump(by_alias=True, exclude_none=True)
         if execution_request.inputs['execution_interval'] is None:
             raise AttributeError("Input 'execution_interval' not found.")
         cron_schedule = execution_request.inputs['execution_interval'].value['cron']
         deploy_name = self._schedule_id_to_deploy_name(schedule_id)
 
-        flow_fn = processor.process_flow
-        flow_fn.persist_result = True
+        flow_fn = processor.process_flow.with_options(
+            persist_result=True, result_serializer=self.result_serializer)
         flow_fn.result_storage = self.result_storage
-        flow_fn.result_serializer = self.result_serializer
 
         source_name = os.path.dirname((inspect.getfile(processor.__class__)))
         module_name = os.path.basename(inspect.getfile(processor.__class__))
@@ -704,7 +745,8 @@ class PrefectManager(BaseManager):
             deploy_id = flow_fn.from_source(
                 source=source_name,
                 entrypoint=entrypoint,
-            ).deploy(name=deploy_name, cron=cron_schedule, work_pool_name="kommonitor-work-pool", parameters=run_params)
+            ).deploy(name=deploy_name, cron=cron_schedule, work_pool_name="kommonitor-work-pool",
+                     parameters=run_params, build=False, push=False)
             logger.debug(f'Successfully created deployment {deploy_id}')
         except httpx.ConnectError as err:
             logger.error(f"Could not connect to prefect server to create deployment: {str(err)}")
@@ -722,6 +764,10 @@ class PrefectManager(BaseManager):
         This manager is able to execute two types of processes:
         """
         processor = self.get_processor(process_id)
+
+        policy = getattr(self, 'access_policy', None)
+        if policy is not None and hasattr(policy, 'bind_processor'):
+            policy.bind_processor(processor, execution_request)
 
         schedule_id = str(uuid.uuid4())
         if isinstance(processor, BasePrefectProcessor):
@@ -742,14 +788,16 @@ class PrefectManager(BaseManager):
             data_dict: dict
     ) -> tuple[str, str, JobStatus]:
         execution_request = ExecuteRequest(inputs=data_dict)
-        logger.warning(f"{data_dict=}")
-        logger.warning(f"{execution_request=}")
 
         # Add ownership information to the request
         try:
             execution_request.properties["user_id"] = g.get("user_id")
         except AttributeError as err:
-            logger.warning(err)
+            raise ProcessorExecuteError('Execution identity unavailable') from None
+
+        policy = getattr(self, 'access_policy', None)
+        if policy is not None:
+            policy.bind(process_id, execution_request, schedule=True)
 
         execution_result = self._schedule(
             process_id=process_id,
@@ -786,6 +834,9 @@ class PrefectManager(BaseManager):
           defined by deployments.
         """
         processor = self.get_processor(process_id)
+        policy = getattr(self, 'access_policy', None)
+        if policy is not None and hasattr(policy, 'bind_processor'):
+            policy.bind_processor(processor, execution_request)
         chosen_mode, additional_headers = self._select_execution_mode(
             requested_execution_mode, processor
         )
@@ -811,18 +862,41 @@ class PrefectManager(BaseManager):
         try:
             job = self.get_job_internal(job_id, include_output=True)
             # multiple outputs via multipart/related are not supported yet
-            generated_outputs, mime_types = self._load_flow_outputs(job.generated_outputs)
-            return mime_types[0], generated_outputs[0]
+            generated_outputs, mime_types = self._load_flow_outputs(job.generated_outputs, job_id)
+            if not generated_outputs:
+                raise JobResultNotFoundError()
+            return mime_types[0], _external_output(mime_types[0], generated_outputs[0])
         except JobNotFoundError as err:
-            log.error(f"Could not find job: {job_id}")
             raise JobResultNotFoundError()
+
+    def get_job_result_resource(self, job_id: str, resource: str):
+        job = self.get_job_internal(job_id, include_output=True)
+        if not isinstance(job.generated_outputs, dict):
+            raise JobResultNotFoundError()
+        results = job.generated_outputs.get('results', [])
+        selected = [item for item in results if item.get('filename') == resource]
+        if len(selected) != 1:
+            raise JobResultNotFoundError()
+        descriptor = dict(job.generated_outputs, results=selected)
+        outputs, media_types = self._load_flow_outputs(descriptor, job_id)
+        if not outputs:
+            raise JobResultNotFoundError()
+        return media_types[0], outputs[0]
+
+    def get_authorized_file(self, job_id: str, filename: str):
+        self.get_job_internal(job_id)
+        policy = getattr(self, 'access_policy', None)
+        if policy is None:
+            raise JobNotFoundError()
+        return policy.file(job_id, filename)
 
     def _flow_run_to_job_status(
             self, flow_run: FlowRun, prefect_flow: Flow, include_output=True
     ) -> JobStatusInfoInternal:
-        job_id = self._flow_run_name_to_job_id(flow_run.name)
+        job_id = _flow_run_job_id(flow_run)
+        self._authorize(flow_run, job_id)
         flow_result = None
-        if include_output:
+        if include_output and flow_run.state_type == StateType.COMPLETED:
             try:
                 flow_result = flow_run.state.result(raise_on_failure=False)
             except (MissingResult, UnfinishedRun, ValueError) as err:
@@ -830,8 +904,9 @@ class PrefectManager(BaseManager):
         execution_request = ExecuteRequest.model_construct(**flow_run.parameters["execution_request"])
         return JobStatusInfoInternal(
             jobID=job_id,
+            execution_properties=execution_request.properties,
             status=self.prefect_state_map[flow_run.state_type],
-            message=flow_run.state.message,
+            message=None,
             processID=prefect_flow.name,
             created=flow_run.created,
             started=flow_run.start_time,
@@ -845,7 +920,8 @@ class PrefectManager(BaseManager):
             self, deployment: DeploymentResponse, prefect_flow: Flow, flow_runs: list[FlowRun],
     ) -> ScheduleStatusInfoInternal:
         schedule_id = self._deploy_name_to_schedule_id(deployment.name)
-        job_ids = [self._flow_run_name_to_job_id(f.name) for f in flow_runs]
+        job_ids = [_flow_run_job_id(f) for f in flow_runs
+                   if self._visible(f, _flow_run_job_id(f))]
         try:
             schedule_inputs = deployment.parameters['execution_request']['inputs']
             user_id = deployment.parameters['execution_request']['properties']['user_id']
@@ -860,20 +936,30 @@ class PrefectManager(BaseManager):
             created=deployment.created,
             updated=deployment.updated,
             status=deployment.status,
-            active=deployment.schedules[0].active,
-            cron=deployment.schedules[0].schedule.cron,
+            active=deployment.schedules[0].active if deployment.schedules else False,
+            cron=deployment.schedules[0].schedule.cron if deployment.schedules else None,
             inputs=schedule_inputs
         )
 
-    def _load_flow_outputs(self, flow_result: dict) -> tuple[list, list] | tuple[None, None]:
+    def _load_flow_outputs(self, flow_result: dict, job_id: str | None = None) -> tuple[list, list] | tuple[None, None]:
+        if not isinstance(flow_result, dict):
+            raise JobResultNotFoundError()
         generated_outputs = []
         mime_types = []
         results = flow_result.get('results', [])
-        print(flow_result)
         for result in results:
             provider = result['provider']
             storage_type = flow_result['providers'][provider]['type']
             basepath = flow_result['providers'][provider]['basepath']
+            policy = getattr(self, 'access_policy', None)
+            if policy is not None:
+                from pathlib import Path
+                if storage_type.lower() != 'localfilesystem' or Path(basepath).is_symlink() or Path(basepath).resolve() != policy.result_directory(job_id):
+                    raise JobResultNotFoundError()
+                path, mime = policy.file(job_id, result['filename'])
+                generated_outputs.append(path.read_bytes())
+                mime_types.append(mime)
+                continue
             output_dir = get_storage(storage_type, basepath=basepath)
             try:
                 generated_outputs.append(output_dir.read_path(result['filename']))
@@ -886,16 +972,22 @@ class PrefectManager(BaseManager):
         else:
             return (None, None)
 
-def delete_flow_outputs(flow_result: dict) -> bool:
+def delete_flow_outputs(flow_result: dict, *, job_id: str | None = None) -> bool:
+    # No arbitrary provider dispatch during maintenance. The caller binds the job.
+    if not isinstance(flow_result, dict) or not job_id:
+        return False
     results = flow_result.get('results', [])
     success = True
     for result in results:
         provider = result['provider']
         storage_type = flow_result['providers'][provider]['type']
         basepath = flow_result['providers'][provider]['basepath']
-        output_dir = get_storage(storage_type, basepath=basepath)
+        root = Path(os.getenv('PROCESS_RESULTS_DIR', '/tmp')).resolve()
+        directory = Path(basepath)
+        if storage_type.lower() != 'localfilesystem' or directory.is_symlink() or directory.resolve() != root / (FLOW_RUN_NAME_PREFIX + job_id):
+            return False
         try:
-            job_result_dir = output_dir.basepath
+            job_result_dir = directory
             if os.path.exists(job_result_dir):
                 shutil.rmtree(job_result_dir)
                 logger.info(f"Successfully deleted job results from {basepath}")
@@ -940,6 +1032,18 @@ def get_flow_runs(
     return flow_runs
 
 
+async def _read_all(reader, **filters):
+    """Do not mistake Prefect's default first page for the authorized total."""
+    records = []
+    for offset in range(0, 100000, 100):
+        page = await reader(limit=100, offset=offset, **filters)
+        records.extend(page)
+        if len(page) < 100:
+            return records
+    # Return no partial count after the bounded server-enumeration ceiling.
+    raise JobError('Process enumeration capacity exceeded')
+
+
 async def _get_prefect_flow_runs(
         states: list[StateType] | None = None, name_like: str | None = None
 ) -> list[FlowRun]:
@@ -955,13 +1059,20 @@ async def _get_prefect_flow_runs(
     else:
         name_like_filter = None
     async with get_client() as client:
-        response = await client.read_flow_runs(
+        response = await _read_all(client.read_flow_runs,
             flow_run_filter=filters.FlowRunFilter(
                 state=state_filter,
                 name=name_like_filter,
             ),
             sort=sorting.FlowRunSort.START_TIME_DESC
         )
+        if name_like == FLOW_RUN_NAME_PREFIX:
+            scheduled = await _read_all(client.read_flow_runs,
+                deployment_filter=filters.DeploymentFilter(
+                    name=filters.DeploymentFilterName(like_=DEPLOY_NAME_PREFIX)),
+                flow_run_filter=filters.FlowRunFilter(state=state_filter),
+                sort=sorting.FlowRunSort.START_TIME_DESC)
+            response = list({str(run.id): run for run in response + scheduled}.values())
     return response
 
 
@@ -977,7 +1088,15 @@ async def _get_prefect_flow_run(flow_run_name: str) -> tuple[FlowRun, Flow] | No
         try:
             flow_run = flow_runs[0]
         except IndexError:
-            result = None
+            try:
+                job_id = flow_run_name.removeprefix(FLOW_RUN_NAME_PREFIX)
+                flow_run = await client.read_flow_run(uuid.UUID(job_id))
+                if _flow_run_job_id(flow_run) != job_id or not flow_run.parameters.get('execution_request'):
+                    return None
+                prefect_flow = await client.read_flow(flow_run.flow_id)
+                result = flow_run, prefect_flow
+            except (ObjectNotFound, ValueError):
+                result = None
         else:
             prefect_flow = await client.read_flow(flow_run.flow_id)
             result = flow_run, prefect_flow
@@ -987,14 +1106,13 @@ async def _get_prefect_flow_run(flow_run_name: str) -> tuple[FlowRun, Flow] | No
 async def _get_prefect_flow_runs_for_deployment(deployment_name: str) -> list[FlowRun] | None:
     """Retrieve prefect flow_run details."""
     async with get_client() as client:
-        flow_runs = await client.read_flow_runs(
+        flow_runs = await _read_all(client.read_flow_runs,
             deployment_filter=filters.DeploymentFilter(
                 name=filters.DeploymentFilterName(any_=[deployment_name])
             ),
             sort=sorting.FlowRunSort.START_TIME_DESC
         )
-        filtered_flow_runs = [f for f in flow_runs if f.state_type != StateType.SCHEDULED ]
-        return filtered_flow_runs
+        return flow_runs
 
 
 
@@ -1013,7 +1131,7 @@ async def _get_prefect_deployments(
     else:
         name_like_filter = None
     async with get_client() as client:
-        response = await client.read_deployments(
+        response = await _read_all(client.read_deployments,
             deployment_filter=filters.DeploymentFilter(
                 name=name_like_filter,
             )
@@ -1035,14 +1153,13 @@ async def _get_prefect_deployment(deployment_name: str) -> tuple[DeploymentRespo
             result = None
         else:
             prefect_flow = await client.read_flow(deployment.flow_id)
-            flow_runs = await client.read_flow_runs(
+            flow_runs = await _read_all(client.read_flow_runs,
                 deployment_filter=filters.DeploymentFilter(
                     name=filters.DeploymentFilterName(any_=[deployment_name])
                 ),
                 sort=sorting.FlowRunSort.START_TIME_DESC
             )
-            filtered_flow_runs = [f for f in flow_runs if f.state_type != StateType.SCHEDULED ]
-            result = deployment, prefect_flow, filtered_flow_runs
+            result = deployment, prefect_flow, flow_runs
         return result
 
 
@@ -1076,7 +1193,15 @@ async def _delete_prefect_flow_run(flow_run_name: str) -> DeploymentResponse | N
         try:
             flow_run = flow_runs[0]
         except IndexError:
-            result = None
+            try:
+                job_id = flow_run_name.removeprefix(FLOW_RUN_NAME_PREFIX)
+                flow_run = await client.read_flow_run(uuid.UUID(job_id))
+                if _flow_run_job_id(flow_run) != job_id:
+                    return None
+                await client.delete_flow_run(flow_run.id)
+                result = flow_run
+            except (ObjectNotFound, ValueError):
+                result = None
         else:
             await client.delete_flow_run(flow_run.id)
             result = flow_run
@@ -1096,6 +1221,8 @@ async def _trigger_prefect_flow_run_for_deployment(deployment_name: str) -> Depl
         except IndexError:
             result = None
         else:
-            flow_run = await client.create_flow_run_from_deployment(deployment.id)
+            job_id = str(uuid.uuid4())
+            flow_run = await client.create_flow_run_from_deployment(
+                deployment.id, parameters={'job_id': job_id}, name=FLOW_RUN_NAME_PREFIX + job_id)
             result = flow_run
         return result

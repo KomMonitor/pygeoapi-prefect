@@ -302,7 +302,7 @@ class ExecuteRequest(pydantic.BaseModel):
     subscriber: Optional[ExecutionSubscriber] = None
 
     # Custom additional properties not strictly specified by OAPIP
-    properties: Dict[str, Any] = {}
+    properties: Dict[str, Any] = pydantic.Field(default_factory=dict)
 
     class Config:
         use_enum_values = True
@@ -338,6 +338,7 @@ class JobStatusInfoBase(pydantic.BaseModel):
 
 
 class JobStatusInfoInternal(JobStatusInfoBase):
+    execution_properties: Dict[str, Any] = pydantic.Field(default_factory=dict, exclude=True)
     negotiated_execution_mode: Optional[ProcessExecutionMode] = None
     requested_response_type: Optional[ProcessResponseType] = None
     requested_outputs: Optional[Dict[str, ExecutionOutput]] = None
